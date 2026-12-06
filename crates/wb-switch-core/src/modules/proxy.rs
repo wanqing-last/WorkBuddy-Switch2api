@@ -174,70 +174,203 @@ const PASSTHROUGH_PARAMS: &[&str] = &[
     "top_logprobs",
 ];
 
-/// 需要从 system prompt 里抹掉的**第三方 agent 身份声明**。
+/// 需要从负载里抹掉的**第三方 agent 身份声明**。
 ///
-/// 社区实测（2026-10-21，群友反馈）：腾讯风控会识别系统提示词里固定的
-/// 「DeepSeek Harness」身份声明，命中就把整条请求判成 `11128 unapproved channel`；
-/// DSH 自带 `includeHarnessIdentity` 开关，关掉它（或把声明从提示词里删掉）即可恢复。
+/// 上游风控认的是「系统提示词里声明的 agent 品牌」：命中 `DeepSeek Harness`
+/// 就把整条请求判成 `11128 unapproved channel` —— 判的是**负载**，换账号无效。
+/// DSH 的 `includeHarnessIdentity` 默认开启，所以只要用户没手动关，
+/// 每个新会话都要先撞一次 400 再自愈。
 ///
-/// 🔴 2026-10-28 起**国内版**也按「指令文本指纹」拦 11128
-/// （同为开源实现 `dsh-workbuddy2api` 的实测结论，与本机现象一致）：
-/// `system` / `developer` / **`assistant` 历史** 里出现 `DeepSeek Harness`
-/// 就整条拒；`user` / `tool` 消息里的品牌名不触发。
+/// 🔴 2026-10-28 起**国内版**也按同一套「指令文本指纹」拦
+/// （开源实现 `dsh-workbuddy2api` 的实测结论，与本机现象一致）：
+/// `system` / `developer` / **`assistant` 历史** / `tools[].function.description`
+/// 都在扫描范围内；`user` / `tool` 消息里的同名词不触发。
 ///
-/// 因此清洗**不能只在 11128 自愈时做**（那样每个新会话都要先撞一次 400），
-/// 必须在默认路径对国内版主动执行 —— 见 [`neutralize_domestic_fingerprints`]。
+/// 因此清洗在**默认路径**对**两个版本**都执行 —— 见
+/// [`neutralize_channel_fingerprints`]。国际版同样认这套指纹，只清洗国内版
+/// 等于让国际版用户每个新会话都先吃一次 400。
 ///
-/// 替换词取 **`DeepSeek`** 而不是整段删掉或换成 `Assistant`：
-/// 它就是原短语的前缀，「powered by DeepSeek Harness」→「powered by DeepSeek」
-/// 语义零损失；换成 `Assistant` 会出现「powered by Assistant」这种病句。
-const IDENTITY_DECLARATIONS: &[&str] = &[
-    "DeepSeek Harness",
-    "deepseek-harness",
-    "DeepSeek-Harness",
+/// 表项 = (掩码, 替换词)，匹配 ASCII 大小写不敏感且要求词边界，
+/// 所以 `DeepSeek Harness` 一条即覆盖 `deepseek-harness` / `DEEPSEEK HARNESS`
+/// 之外的写法由下面的连字符、下划线、驼峰三条兜。
+///
+/// 替换词为什么取品牌前缀而不是整段删：`powered by DeepSeek Harness` →
+/// `powered by DeepSeek` 语义零损失；换成 `Assistant` 会得到
+/// 「powered by Assistant」这种病句。
+const AGENT_IDENTITY_MASKS: &[(&str, &str)] = &[
+    // DSH / DeepSeek Harness —— 已实测触发 11128，最关键的一条
+    ("DeepSeek Harness", "DeepSeek"),
+    ("DeepSeek-Harness", "DeepSeek"),
+    ("DeepSeek_Harness", "DeepSeek"),
+    ("DeepSeekHarness", "DeepSeek"),
+    ("DSH Agent", "DeepSeek"),
+    ("DSH", "DeepSeek"),
+    // 其它会自我声明的第三方 CLI agent：换成官方渠道称呼
+    ("Claude Code", "CodeBuddy"),
+    ("Codex CLI", "CodeBuddy"),
+    ("Gemini CLI", "CodeBuddy"),
+    ("Qwen Code", "CodeBuddy"),
+    ("OpenCode", "CodeBuddy"),
+    ("Roo Code", "CodeBuddy"),
+    ("Aider", "CodeBuddy"),
 ];
 
-/// 把 system 文本里的第三方身份声明替换成中性称呼（ASCII 大小写不敏感）。
+/// `<品牌> Harness` 里**已知**会被判成第三方渠道的品牌（小写比较）。
+const THIRD_PARTY_AGENT_BRANDS: &[&str] = &[
+    "deepseek", "dsh", "opencode", "open-code", "aider", "cline", "roo", "qwen",
+    "kimi", "moonshot", "zhipu", "glm", "mistral", "llama", "cursor",
+];
+
+/// `<X> Harness` 里**不该动**的 `X`：`test harness` / `eval harness` 这类
+/// 正常的「测试夹具」用法。
+///
+/// 这层白名单不是锦上添花：工程类提示词里 `test harness` 极常见，
+/// 一律抹成 `test` 会把用户提示词改出语法错误。
+const HARNESS_SAFE_PREFIXES: &[&str] = &[
+    "test", "tests", "eval", "evals", "bench", "benchmark", "benchmarks",
+    "integration", "unit", "ci", "cd", "ui", "ux", "load", "fuzz", "custom",
+    "internal", "the", "this", "that", "my", "your", "our", "their", "a", "an",
+    "agent", "agents", "model", "prompt", "tool", "tools", "runtime", "training",
+    "harness",
+];
+
+/// ASCII 小写影子串：只折叠 ASCII 大小写，**长度与原文逐字节一致**。
+///
+/// 这样下标既能索引影子也能索引原文，不必先做整串 `to_lowercase()`
+/// （那会改变字节偏移，中文提示词里一改就切坏 UTF-8 边界）。
+fn ascii_lower_shadow(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .iter()
+        .map(|b| b.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// 从 `from` 起吃掉一个词元，返回词元结束下标。
+fn word_end(bytes: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < bytes.len() && is_word_byte(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// 跳过词元之间的分隔符（空格 / 制表 / 连字符 / 下划线）。
+///
+/// 返回 `(下一个词元起点, 是否真的跨过了分隔符)`。不允许跨换行 ——
+/// 跨行的两行文字不是同一个短语，误判会把正常内容拆坏。
+fn skip_separators(bytes: &[u8], from: usize) -> (usize, bool) {
+    let mut i = from;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'-' | b'_') {
+        i += 1;
+    }
+    (i, i > from)
+}
+
+/// `bytes[i..]` 是否以 `lit` 开头且 `lit` 后面是词边界（`lit` 必须全小写）。
+fn starts_word(bytes: &[u8], i: usize, lit: &[u8]) -> bool {
+    i + lit.len() <= bytes.len()
+        && &bytes[i..i + lit.len()] == lit
+        && (i + lit.len() == bytes.len() || !is_word_byte(bytes[i + lit.len()]))
+}
+
+/// `<X> Harness` 的 `X` 是不是**第三方 agent 品牌**。
+///
+/// 判定顺序：白名单（测试夹具用法）→ 已知品牌表 → 未知词按产品名特征猜
+/// （含内部大写 `FooBar`、全大写缩写 `DSH`）。宁可漏判也不误伤普通英文。
+fn is_third_party_agent_brand(lower: &str, orig: &str) -> bool {
+    if HARNESS_SAFE_PREFIXES.contains(&lower) {
+        return false;
+    }
+    if THIRD_PARTY_AGENT_BRANDS.contains(&lower) {
+        return true;
+    }
+    let inner_upper = orig.char_indices().skip(1).any(|(_, c)| c.is_ascii_uppercase());
+    let acronym = orig.len() >= 2
+        && orig.len() <= 8
+        && orig
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    inner_upper || acronym
+}
+
+/// 把一个任意品牌的 `Harness` 后缀抹掉：`Foo Harness` → `Foo`。
+fn strip_harness_suffix(lower: &[u8], text: &str, i: usize) -> Option<(String, usize)> {
+    // 只有当 `i` 落在词首时才可能是品牌
+    if !is_word_byte(lower[i]) || (i > 0 && is_word_byte(lower[i - 1])) {
+        return None;
+    }
+    let we = word_end(lower, i);
+    let (next, crossed) = skip_separators(lower, we);
+    if !crossed || !starts_word(lower, next, b"harness") {
+        return None;
+    }
+    let brand_lower = std::str::from_utf8(&lower[i..we]).ok()?;
+    if !is_third_party_agent_brand(brand_lower, &text[i..we]) {
+        return None;
+    }
+    Some((text[i..we].to_string(), next + "harness".len()))
+}
+
+/// 抹掉文本里的**第三方 agent 身份声明**（详见 [`AGENT_IDENTITY_MASKS`]）。
 ///
 /// 返回 `None` = 没有命中，调用方不必改动原串。
 ///
-/// 实现按**字节**逐位比较、按 `char` 步进：既不破坏 UTF-8 边界，
-/// 也不需要为大小写转换预先做整串 lower（那样会改变字节偏移）。
-fn strip_identity_declarations(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
+/// 两条路径：
+/// 1. 字面量表 —— `DeepSeek Harness` / `DSH` / `Claude Code` 等已知写法，
+///    命中就换成官方称呼；
+/// 2. 结构化规则 —— 任意 `<品牌> Harness`（未知品牌也能认），
+///    只抹 `Harness`、保留品牌。
+///
+/// 实现按**字节**比较、按 `char` 步进：既不破坏 UTF-8 边界，也不改动原文大小写
+/// （品牌词原样保留）。
+fn scrub_agent_identity(text: &str) -> Option<String> {
+    let lower = ascii_lower_shadow(text);
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
-    let mut hit = false;
-    'outer: while i < bytes.len() {
-        for phrase in IDENTITY_DECLARATIONS {
-            let p = phrase.as_bytes();
-            if i + p.len() <= bytes.len()
-                && bytes[i..i + p.len()]
-                    .iter()
-                    .zip(p.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    let mut hits = 0usize;
+    while i < lower.len() {
+        // ① 字面量表
+        let mut done = false;
+        for (mask, repl) in AGENT_IDENTITY_MASKS {
+            let m = mask.as_bytes();
+            let end = i + m.len();
+            if end <= lower.len()
+                && lower[i..end].eq_ignore_ascii_case(m)
+                && (i == 0 || !is_word_byte(lower[i - 1]))
+                && (end == lower.len() || !is_word_byte(lower[end]))
             {
-                out.push_str("DeepSeek");
-                i += p.len();
-                hit = true;
-                continue 'outer;
+                out.push_str(repl);
+                i = end;
+                hits += 1;
+                done = true;
+                break;
             }
+        }
+        if done {
+            continue;
+        }
+        // ② `<任意品牌> Harness`
+        if let Some((brand, end)) = strip_harness_suffix(&lower, text, i) {
+            out.push_str(&brand);
+            i = end;
+            hits += 1;
+            continue;
         }
         // 未命中：按完整字符推进一步（保证落在 UTF-8 边界上）
         let ch = text[i..].chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
     }
-    if hit {
-        Some(out)
-    } else {
-        None
-    }
+    (hits > 0).then_some(out)
 }
 
 /// 把**被空格包围的裸 `@`** 换成全角 `＠`，返回 `None` 表示没命中。
 ///
-/// 国内版 11128 的第二道判据（2026-10-28，见 [`IDENTITY_DECLARATIONS`]）：
+/// 国内版 11128 的第二道判据（2026-10-28，见 [`scrub_agent_identity`]）：
 /// 同一条消息里出现**裸 `@` 提及**（两侧都是空格）且同时出现
 /// 「`@` 前缀是路径」那段说明 → 拒。
 ///
@@ -254,18 +387,44 @@ fn neutralize_bare_at(text: &str) -> Option<String> {
     Some(text.replace(" @ ", " ＠ "))
 }
 
-/// **国内版**出站前的主动清洗：抹掉渠道校验会认的「指令文本指纹」。
+/// 单段文本的指纹清洗：身份声明**两个版本都清**，裸 `@` 只清国内版
+/// （国际版没有这条判据，动它等于白改用户内容）。
+fn scrub_fingerprints(text: &str, edition: Edition) -> Option<String> {
+    let mut cur = text.to_string();
+    let mut hit = false;
+    if let Some(v) = scrub_agent_identity(&cur) {
+        cur = v;
+        hit = true;
+    }
+    if edition == Edition::Domestic {
+        if let Some(v) = neutralize_bare_at(&cur) {
+            cur = v;
+            hit = true;
+        }
+    }
+    hit.then_some(cur)
+}
+
+/// 出站前的**主动**清洗：抹掉渠道校验会认的「指令文本指纹」。
 ///
 /// 为什么必须主动做（而不是等 11128 再自愈）：
 /// 自愈是在**已经撞墙之后**才发生，每个新会话都要多花一次 400 + 一次重发；
 /// 而且自愈只对 `unapproved channel` 变体生效，对「文本指纹」这一道命中不了。
 ///
+/// 🔴 两个版本都执行。同一套风控、只是国际版判据更松；清洗代价仅是把品牌词
+/// 换成中性词，比让国际版用户每开一个新会话先吃一次 400 划算得多。
+///
 /// 清洗范围严格对齐上游实测判据：
 /// - 角色：`system` / `developer` / `assistant`（**assistant 历史也被扫描**，
 ///   否则「上一轮提到过品牌名」会让后续每一轮都复发）
-/// - 载体：字符串 content、multipart 的 text 块、以及 tool 的 description
+/// - 载体：字符串 content、multipart 的 text 块、`name` 字段、
+///   以及 tool 的 description（见 [`neutralize_tool_fingerprints`]）
 /// - `user` / `tool` 内容不动（实测不触发，改了反而有损用户内容）
-fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<String>) {
+fn neutralize_channel_fingerprints(
+    edition: Edition,
+    messages: &mut Value,
+    degraded: &mut Vec<String>,
+) {
     let Some(arr) = messages.as_array_mut() else {
         return;
     };
@@ -275,59 +434,61 @@ fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<Str
         if !matches!(role, "system" | "developer" | "assistant") {
             continue;
         }
+        // `name` 常被客户端写成 agent 名（部分客户端把 `deepseek-harness` 放这儿）。
+        // 只在与身份指纹重合时才摘，别的 name 是正常业务标识，删了会丢信息。
+        let name_hits = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|n| scrub_agent_identity(n).is_some())
+            .unwrap_or(false);
+        if name_hits {
+            if let Some(o) = item.as_object_mut() {
+                o.remove("name");
+            }
+            hits += 1;
+        }
         let Some(content) = item.get_mut("content") else {
             continue;
         };
         match content {
             Value::String(s) => {
-                let mut next = s.clone();
-                if let Some(v) = strip_identity_declarations(&next) {
-                    next = v;
+                if let Some(v) = scrub_fingerprints(s, edition) {
+                    *s = v;
                     hits += 1;
                 }
-                if let Some(v) = neutralize_bare_at(&next) {
-                    next = v;
-                    hits += 1;
-                }
-                *s = next;
             }
             Value::Array(parts) => {
                 for part in parts.iter_mut() {
                     // 先拷成 owned String 再写回：避免同时持有只读借用与可变借用。
-                    let Some(mut next) = part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
+                    let Some(next) = part.get("text").and_then(Value::as_str).map(str::to_string)
                     else {
                         continue;
                     };
-                    if let Some(v) = strip_identity_declarations(&next) {
-                        next = v;
+                    if let Some(v) = scrub_fingerprints(&next, edition) {
+                        part["text"] = Value::String(v);
                         hits += 1;
                     }
-                    if let Some(v) = neutralize_bare_at(&next) {
-                        next = v;
-                        hits += 1;
-                    }
-                    part["text"] = Value::String(next);
                 }
             }
             _ => {}
         }
     }
     if hits > 0 {
-        degraded.push(format!("国内版渠道指纹清洗 {hits} 处"));
+        degraded.push(format!("渠道指纹清洗 {hits} 处"));
     }
 }
 
 /// 工具描述同样在扫描范围内（`tools[].function.description`）。
-fn neutralize_domestic_tool_descriptions(tools: &mut Value, degraded: &mut Vec<String>) {
+///
+/// 🔴 只动 `description`，**不动** `function.name`：函数名被模型写进 tool_calls
+/// 里做配对，改名会让整段会话的工具调用全部失配，比被拦更糟。
+fn neutralize_tool_fingerprints(edition: Edition, tools: &mut Value, degraded: &mut Vec<String>) {
     let Some(arr) = tools.as_array_mut() else {
         return;
     };
     let mut hits = 0usize;
     for tool in arr.iter_mut() {
-        let Some(mut next) = tool
+        let Some(next) = tool
             .get("function")
             .and_then(|f| f.get("description"))
             .and_then(Value::as_str)
@@ -335,18 +496,13 @@ fn neutralize_domestic_tool_descriptions(tools: &mut Value, degraded: &mut Vec<S
         else {
             continue;
         };
-        if let Some(v) = strip_identity_declarations(&next) {
-            next = v;
+        if let Some(v) = scrub_fingerprints(&next, edition) {
+            tool["function"]["description"] = Value::String(v);
             hits += 1;
         }
-        if let Some(v) = neutralize_bare_at(&next) {
-            next = v;
-            hits += 1;
-        }
-        tool["function"]["description"] = Value::String(next);
     }
     if hits > 0 {
-        degraded.push(format!("国内版工具描述清洗 {hits} 处"));
+        degraded.push(format!("工具描述清洗 {hits} 处"));
     }
 }
 
@@ -401,11 +557,13 @@ fn sanitize_messages_aggressive(messages: &mut Value, degraded: &mut Vec<String>
             m["content"] = Value::String(flat);
             touched = true;
         }
-        // 4. 抹掉第三方 agent 身份声明（见 IDENTITY_DECLARATIONS）。
+        // 4. 抹掉第三方 agent 身份声明（见 AGENT_IDENTITY_MASKS）。
         //    只对 system 生效 —— 用户消息里的同名词是正常内容，不该动。
+        //    正常路径已由 neutralize_channel_fingerprints 清过，这里兜的是
+        //    「撞墙后才走到的重试」：内容块刚被拍平，可能又拼出新的命中。
         if m.get("role").and_then(Value::as_str) == Some("system") {
             if let Some(text) = m.get("content").and_then(Value::as_str) {
-                if let Some(cleaned) = strip_identity_declarations(text) {
+                if let Some(cleaned) = scrub_agent_identity(text) {
                     m["content"] = Value::String(cleaned);
                     touched = true;
                 }
@@ -1964,11 +2122,9 @@ fn build_upstream_body_ex(
         .to_string();
     let messages = incoming.get("messages").cloned().unwrap_or_else(|| json!([]));
     let mut sanitized = sanitize_messages(&messages, degraded);
-    // 🔴 国内版必须**主动**清洗渠道指纹（2026-10-28 起按文本内容判）。
+    // 🔴 渠道指纹（含第三方 agent 身份声明）必须**主动**清洗，两个版本都清。
     // 放在 aggressive 之前：默认路径就要干净，而不是等撞了 11128 再补救。
-    if edition == Edition::Domestic {
-        neutralize_domestic_fingerprints(&mut sanitized, degraded);
-    }
+    neutralize_channel_fingerprints(edition, &mut sanitized, degraded);
     if aggressive {
         sanitize_messages_aggressive(&mut sanitized, degraded);
     }
@@ -1984,11 +2140,18 @@ fn build_upstream_body_ex(
             body[*key] = v.clone();
         }
     }
+    // `user` 是 OpenAI 的调用方标识，部分 Agent 客户端会把自家名字写在这里
+    // （`"user":"deepseek-harness"`）。它同样会被上游当成渠道指纹，
+    // 且不在 messages 里，前面的清洗扫不到 —— 单独过一道。
+    if let Some(uid) = body.get("user").and_then(Value::as_str).map(str::to_string) {
+        if let Some(clean) = scrub_agent_identity(&uid) {
+            body["user"] = Value::String(clean);
+            degraded.push("user-field".to_string());
+        }
+    }
     if let Some(t) = incoming.get("tools") {
         let mut tools = t.clone();
-        if edition == Edition::Domestic {
-            neutralize_domestic_tool_descriptions(&mut tools, degraded);
-        }
+        neutralize_tool_fingerprints(edition, &mut tools, degraded);
         body["tools"] = tools;
     }
     // 🔴 `tool_choice` 必须**归一化**后再发：上游只吃字符串，
@@ -4669,14 +4832,54 @@ mod tests {
         assert_eq!(msg(1), "请解释 @ 的用法", "user 内容必须原样");
         assert_eq!(msg(3), "result mentions DeepSeek Harness", "tool 内容必须原样");
 
-        // 国际版不做这套清洗（上游判据不同，无谓改动）
+        // 国际版同样清身份声明（同一套风控）：品牌名不能留，裸 @ 不动
         let mut d2 = Vec::new();
         let intl = build_upstream_body(&incoming, Edition::International, &mut d2);
         let intl_sys = intl["messages"][0]["content"].as_str().unwrap();
         assert!(
-            intl_sys.contains("DeepSeek Harness"),
-            "国际版不该被国内版的规则清洗"
+            !intl_sys.contains("DeepSeek Harness"),
+            "国际版也要清身份声明: {intl_sys}"
         );
+        assert!(
+            intl_sys.contains(" @ "),
+            "国际版没有裸 @ 判据，不该改用户内容: {intl_sys}"
+        );
+    }
+
+    /// 身份指纹的检测覆盖面：`name` 字段、`user` 字段、工具描述，
+    /// 三条都是 messages 正文之外的漏网通道。
+    #[test]
+    fn detects_identity_in_name_user_and_tool_fields() {
+        let incoming = json!({
+            "model": "m",
+            "user": "deepseek-harness",
+            "messages": [
+                {"role": "system", "name": "dsh", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "f", "description": "You are DeepSeek Harness."}
+            }]
+        });
+        let mut degraded = Vec::new();
+        let out = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+
+        assert!(
+            out["messages"][0].get("name").is_none(),
+            "name 字段命中身份指纹时必须摘掉: {:?}",
+            out["messages"][0]
+        );
+        assert_eq!(
+            out["user"], "DeepSeek",
+            "user 字段同样要被识别: {:?}",
+            out["user"]
+        );
+        assert!(!out["tools"][0]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Harness"));
+        assert!(degraded.iter().any(|d| d == "user-field"));
     }
 
     /// 会话粘性：同一会话必须固定同一个号；换会话才重新分配。
@@ -5310,23 +5513,48 @@ mod tests {
     #[test]
     fn strips_third_party_identity_declarations() {
         assert_eq!(
-            strip_identity_declarations("You are DeepSeek Harness, an agent.").as_deref(),
+            scrub_agent_identity("You are DeepSeek Harness, an agent.").as_deref(),
             Some("You are DeepSeek, an agent.")
         );
         // 大小写变体
         assert_eq!(
-            strip_identity_declarations("powered by deepseek harness").as_deref(),
+            scrub_agent_identity("powered by deepseek harness").as_deref(),
             Some("powered by DeepSeek")
         );
         // 连字符写法
-        assert!(strip_identity_declarations("via deepseek-harness bridge").is_some());
+        assert!(scrub_agent_identity("via deepseek-harness bridge").is_some());
         // 中文混排不破坏 UTF-8
         let mixed = "你是DeepSeek Harness，一个助手。";
-        let out = strip_identity_declarations(mixed).unwrap();
+        let out = scrub_agent_identity(mixed).unwrap();
         assert_eq!(out, "你是DeepSeek，一个助手。");
         assert!(out.is_char_boundary(out.len()));
         // 未命中 → None（调用方不该改写用户提示词）
-        assert_eq!(strip_identity_declarations("You are a helpful assistant."), None);
+        assert_eq!(scrub_agent_identity("You are a helpful assistant."), None);
+    }
+
+    /// 检测要能认出**没写在表里的**第三方 agent 名（`<任意品牌> Harness`），
+    /// 同时**不能**误伤工程提示词里的 `test harness` / `eval harness`。
+    #[test]
+    fn detects_unlisted_harness_brands_without_eating_test_harness() {
+        // 未知品牌，靠「内部大写」特征识别
+        assert_eq!(
+            scrub_agent_identity("You are powered by FooBar Harness.").as_deref(),
+            Some("You are powered by FooBar.")
+        );
+        // 全大写缩写品牌
+        assert_eq!(
+            scrub_agent_identity("built on XYC Harness v2").as_deref(),
+            Some("built on XYC v2")
+        );
+        // 正常英文：测试夹具，一个字都不能动
+        assert_eq!(scrub_agent_identity("we ship a test harness"), None);
+        assert_eq!(scrub_agent_identity("run the eval harness nightly"), None);
+        assert_eq!(scrub_agent_identity("the harness is under tools/"), None);
+        // 其它 CLI agent 的自我声明
+        assert_eq!(
+            scrub_agent_identity("You are Claude Code, Anthropic's CLI.").as_deref(),
+            Some("You are CodeBuddy, Anthropic's CLI.")
+        );
     }
 
     /// 自愈路径必须把身份声明一并抹掉，但**不能**动 user 消息里的同名词。
